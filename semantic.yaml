@@ -1,0 +1,208 @@
+# 语义层 v0.5（12/6：取值来自 dbt accepted_values 测试和真实数据分布）
+# 作用：告诉大模型每张表、每个字段的业务含义和常用口径，让它知道该查哪张表、哪一列。
+# 规则：这里只写结构和含义，不写任何真实数据（地址、人名、金额）。
+# 【待确认】= 需要 Iris 按公司实际业务确认或补充。
+
+database: rental_dwh
+schema: gold   # 所有表名前都加 gold.
+business: 悉尼一家租房中介，管理约 150 套房产，按整套或按房间出租。
+data_range: 应收租金按租约推算，从 2025-07 开始；实收（收款记录）录到「实收录入截止月」为止，截止月用子查询动态取：(select max(month_start) from gold.rpt_rent_received_month where total_recorded_aud > 0)。截止月之后的月份 = 实收未录入，不能当作没交钱。
+time_rule: 「这个月」= 所查那张表最后有数据的月份，用子查询动态取，例如 month_start = (select max(month_start) from 那张表)，不要写死日期，不要用 CURRENT_DATE；「上个月」= 那个月份减 1 个月。结果里必须带一列 month_start 显示用的是哪个月。按租约起止日期判断在租时，以 gold.fact_rent_roll_month 的最新月份为准。
+display_rule: 结果里要展示房产时，必须关联 gold.dim_property 显示 master_address_raw（地址），不要只给 property_id
+boundary_rule: 「X 以上」「X 以下」「X 以内」包含 X 本身（>= / <=）；「超过 X」「多于 X」「不足 X」「少于 X」不包含 X（> / <）。
+null_rule: 取最新日期一律用 max(日期)，或 ORDER BY 日期 DESC NULLS LAST；不要用不带 NULLS LAST 的 ORDER BY ... DESC LIMIT 1，因为 PostgreSQL 倒序时 NULL 排在最前。
+inspection_rule: fact_inspection_notice.notice_type 取值：routine=查房，fire=消防检查，other=其他。问「查房」只统计 notice_type = 'routine'；问「消防」用 'fire'；问「通知」才统计全部。「最近 N 个月」按该类型自己的最新日期往前推。
+room_rule: 问「房间」「几个房间」「房间数」「卧室」「几室」时，一律用 gold.dim_property_layout 的 bedrooms（房间数 = sum(bedrooms)）。gold.dim_room 只有 5 套房的房间名，绝对不能用来计数。
+sensitive_rule: sensitive 字段（地址、租客姓名）可以出现在查询结果里，因为结果只在公司内部电脑显示、不会发给模型；excluded_columns 永远不能查
+window_rule: 累计、滚动类问题（累计欠租、累计收入、截至某月）一律先在全部历史上开窗，再在外层 WHERE 筛目标月份；不要在开窗的那一层按日期过滤，因为 SQL 先执行 WHERE 再算窗口函数，过滤会把起点之前的数据截掉。
+
+tables:
+
+  dim_property:
+    description: 房产维度表，一行一套房产。
+    grain: 每套房产一行
+    primary_key: property_id
+    columns:
+      property_id: 房产唯一 ID，其他表都用它关联房产
+      property_key: 标准化后的地址键（内部匹配用，一般不需要查）
+      unit_number: 单元号
+      street_number: 门牌号
+      street_name: 街道名
+      is_rented_by_room: 是否按房间分租（true=按房间出租，false=整套出租）
+      in_reconciliation: 是否出现在「所有房子入账核对」表里，即在租金对账范围内（按表名推断，可再找老板确认）
+      master_address_raw: 完整地址原文
+    sensitive: [master_address_raw]
+
+  dim_room:
+    description: 房间名称明细，只录入了 5 套分租房产（共 30 个房间），覆盖不全。只用于查某套房有哪些房间名称；禁止用它统计房间总数或卧室数，那类问题用 gold.dim_property_layout。
+    grain: 每个房间一行
+    primary_key: room_id
+    columns:
+      room_id: 房间唯一 ID
+      property_id: 所属房产，关联 dim_property.property_id
+      room_label: 房间名称或编号（如 Room 1）
+
+  gold.dim_property_layout:
+    description: 房型表，每套房的卧室数和卫生间数，覆盖全部在管房产。问房间数、卧室数、几室几卫、户型分布都用这张表。注意它在 entry schema，写 SQL 要写 gold.dim_property_layout。
+    grain: 每套房产一行
+    primary_key: property_id
+    columns:
+      property_id: 房产 ID，关联 dim_property.property_id
+      bedrooms: 卧室数（整数）
+      bathrooms: 卫生间数（可为 1.5 这种小数）
+
+  dim_tenancy:
+    description: 租约维度表，一行一份租约（同一租约在多个 Excel 版本里只保留最新版本）。
+    grain: 每份租约一行
+    primary_key: tenancy_id
+    columns:
+      tenancy_id: 租约唯一 ID
+      property_id: 租的哪套房产，关联 dim_property.property_id
+      tenant_name: 租客姓名
+      is_principal_tenant: 是否为主租客（合租时签约的那个人）
+      lease_type: 租约类型，取值 whole_unit（整套出租，最多）/ room_share（按房间合租）/ studio（单间公寓）/ short_term（短租）/ sublet（转租）/ unspecified（原表没写类型）
+      lease_start: 租约开始日期
+      lease_end: 租约结束日期
+      rent_pattern: 原表租金的写法，取值 plain（一个固定数）/ unchanged（写着不变）/ rent_change（期间涨价或降价，如「920, from 2.6 970」）/ negotiable_range（写的是区间，可议价）/ tenant_share（写的是个人分摊额）/ missing（没写）/ other（其他）
+      unit_weekly_rent: 整套房每周租金（澳元）
+      tenant_weekly_share: 这个租客每周分摊的租金（澳元）
+      rent_range_high: rent_pattern = negotiable_range 时区间的上限（澳元/周），其他情况为空
+      dates_written_reversed: 原表日期是否写反了（数据质量标记）
+      source_file / snapshot_rank / snapshot_count: 来源和版本信息，查询一般不用
+    sensitive: [tenant_name]
+    excluded_columns: [visa_expiry_date]   # 签证到期日属于敏感个人信息，不提供给问数
+    notes: 「在租」= lease_start <= 今天 且 (lease_end 为空 或 lease_end >= 今天)（通用定义；续租未改结束日的情况可能偏少）
+
+  fact_rent_roll_month:
+    description: 每套房产每个月的应收与实收租金。
+    grain: 每套房产 × 每个月 一行
+    primary_key: [property_id, month_start]
+    columns:
+      property_id: 房产，关联 dim_property.property_id
+      month_start: 月份第一天（按月筛选用这一列）
+      month_end: 月份最后一天
+      days_with_tenancy: 这个月有租约覆盖的天数
+      days_rent_unclear: 这个月租金无法确定的天数
+      rent_basis: 应收租金的计算依据，取值 unit_rent（按整套租金）/ room_rent（按各房间租金相加）/ room_rents_estimated（房间租金部分缺失，已估算）/ rent_type_changed_in_month（当月整套和分房间切换过）/ unclear（无法确定）/ no_tenancy（当月没有租约，空置）
+      unclear_reason: 租金无法确定的原因
+      expected_rent_aud: 应收租金（澳元，按租约折算）
+      expected_rent_with_rules_aud: 应用业务规则（如空置减免）后的应收租金
+      rent_rules_applied: 应用了哪些规则
+      cash_received_aud: 现金实收
+      rmb_received_aud: 人民币收款折合澳元
+      vacancy_credit_aud: 空置抵扣金额
+      has_recorded_payment: 这个月是否有任何收款记录
+      recorded_minus_expected_aud: 记录的实收 − 应收（负数=少收/欠租）
+
+  rpt_rent_received_month:
+    description: 月度租金实收报表，在 fact_rent_roll_month 基础上汇总了所有收款渠道。
+    grain: 每套房产 × 每个月 一行
+    primary_key: [property_id, month_start]
+    columns:
+      property_id: 房产
+      month_start: 月份第一天
+      rent_basis: 应收依据，取值同 fact_rent_roll_month.rent_basis
+      expected_rent_aud: 应收租金
+      expected_rent_with_rules_aud: 应用规则后的应收租金
+      cash_received_aud: 现金实收
+      rmb_received_aud: 人民币收款折合澳元
+      typed_received_aud: 在系统里手工录入的收款（entry 录入表，不是 Excel 来的；按字段名推断）
+      total_recorded_aud: 所有渠道合计实收
+      recorded_minus_expected_with_rules_aud: 合计实收 − 规则后应收（负数=欠租）
+
+  fact_water_bill:
+    description: 水费账单，一行一张账单（新旧工作簿版本已去重）。
+    grain: 每套房产 × 每个账期 一行
+    primary_key: water_bill_id
+    columns:
+      water_bill_id: 账单唯一 ID
+      property_id: 房产，关联 dim_property.property_id
+      address_raw: 地址原文
+      period_text: 账期原文
+      period_start: 账期开始日期
+      period_end: 账期结束日期
+      amount: 水费金额（澳元）
+      has_water_bill_copy: 是否有账单副本
+      company_paid_date: 公司垫付水费的日期
+      invoice_sent_date: 给租客开发票的日期
+      invoice_sent_by: 开发票的员工
+      settled_in_exit_report: 是否已在退房报告里结清
+      invoice_status: 发票状态，取值 settled_in_exit_report（退房已结清）/ invoice_sent（已开发票）/ invoice_not_sent（未开发票）
+      tenant_paid_date: 租客付款日期
+      tenant_payment_recorded: 是否记录了租客付款
+      follow_up_status: 跟进状态，取值 closed（已结案）/ company_not_paid_yet（公司还没付）/ invoice_overdue（发票开晚了）/ invoice_due_soon（待开发票，未到期）/ payment_date_unknown（日期缺失）/ payment_overdue（租客逾期未付）/ awaiting_payment（等租客付款，未到期）
+      days_past_due: 逾期天数（未逾期为负数或空）
+      may_be_unrecoverable: 可能收不回来（公司付款超过法定追讨期仍未开发票）
+    sensitive: [address_raw]
+
+  fact_inspection_notice:
+    description: 查房和消防检查通知，一行一次通知。
+    grain: 每次通知一行
+    primary_key: notice_id
+    columns:
+      notice_id: 通知唯一 ID
+      notice_type: 通知类型，取值 routine（常规查房）/ fire（消防检查）/ other（其他）
+      property_id: 房产，关联 dim_property.property_id
+      notice_date: 上门检查的日期
+      time_text: 上门时间原文
+      notice_given_date: 发出通知的日期
+      category: 其他事项的自由文本备注（如 玻璃安全调查、工程检查、除虫、pest control），约 96% 为空，不适合做精确筛选；按事项查时用 notice_type 或 like 模糊匹配
+      sent_by: 发通知的员工
+      notice_sent: 是否已发通知
+      pre_check_by: 提前检查的员工
+      attended_by: 实际上门的员工
+      is_completed: 是否已完成
+      follow_up_by: 跟进的员工
+
+  fact_turnover_case:
+    description: 退租换租案例，一行一次旧租客搬出、新租客搬入的流程。
+    grain: 每个换租案例一行
+    primary_key: case_id
+    columns:
+      case_id: 案例唯一 ID
+      property_id: 房产，关联 dim_property.property_id
+      turnover_section: 换租情况分组，取值 move_out_new_tenant_found（旧租客搬出、已找到新租客）/ move_out_not_relisted（搬出后未重新挂牌）/ awaiting_long_term_tenant（等待长租客）/ relisting_short_term（重新挂牌做短租）/ long_term_to_short_term（长租转短租）/ sublet（转租）
+      old_contract_end_date: 旧合同到期日
+      actual_move_out_date: 旧租客实际搬出日期
+      new_move_in_date: 新租客搬入日期
+      move_out_date_used: 计算空置时采用的搬出日期
+      has_next_tenant: 是否已经找到下一个租客
+      vacancy_days: 空置天数（统计用这一列）：搬出到新租客搬入之间的天数，负数已按 0 处理；空值=还没找到下一个租客、天数未知，avg 会自动跳过空值
+      vacancy_gap_days: 原始差值（新租客搬入日 − 搬出日），可能为负（前后租约重叠）或空；只用于检查数据，统计空置天数时绝对不用它，也不要自己写 GREATEST(vacancy_gap_days, 0)（GREATEST 会把空值变成 0）
+      listed_rent_raw: 挂牌租金原文
+      actual_rent_raw: 实际成交租金原文
+
+relationships:
+  - 所有事实表通过 property_id 关联 dim_property
+  - dim_room.property_id → dim_property.property_id
+  - gold.dim_property_layout.property_id → dim_property.property_id
+  - dim_tenancy.property_id → dim_property.property_id
+
+metrics:   # 常用口径：问到这些词时按这里的定义写 SQL
+  应收租金: sum(expected_rent_with_rules_aud)，表 rpt_rent_received_month，按 month_start 筛月份
+  实收租金: sum(total_recorded_aud)，表 rpt_rent_received_month（= Excel 工作簿 + 收款录入，唯一完整口径）。fact_rent_roll_month 里的 has_recorded_payment、recorded_minus_expected_aud 只代表 Excel 工作簿记录、不完整，实收和欠租问题一律不用它们。
+  欠租: 累计差额 < 0 才算欠租。写法：先在 rpt_rent_received_month 的全部月份上用 sum(recorded_minus_expected_with_rules_aud) over (partition by property_id order by month_start) 算累计差额（开窗之前不许按日期过滤，否则前面欠的会丢），再在外层取目标月份那一行、累计差额 < 0 的房产；结果显示地址和累计差额。「截至 X 月」= 外层 month_start = X 月第一天；问题没说月份 = 实收录入截止月（不是表里最新月份）。目标月晚于实收录入截止月时，回答「该月实收未录入」，不算欠租。
+  未开发票的水费: fact_water_bill where invoice_status = 'invoice_not_sent'
+  逾期未付的水费: fact_water_bill where follow_up_status = 'payment_overdue'
+  空置天数: avg(vacancy_days) from fact_turnover_case（负数已按 0 处理）。vacancy_gap_days 是原始差值，可能为负（前后两段租约重叠），只用于检查数据，统计空置天数时绝对不用它。
+  在租房产数: count(distinct property_id) from fact_rent_roll_month where days_with_tenancy > 0，按 month_start 筛月份（不要用 dim_tenancy 的租约起止日期自己推算）
+  查房次数: count(*) from fact_inspection_notice where notice_type = 'routine'
+  消防检查次数: count(*) from fact_inspection_notice where notice_type = 'fire'
+  在管房产数: count(*) from dim_property
+  房间数（卧室总数）: sum(bedrooms) from gold.dim_property_layout
+  户型分布: gold.dim_property_layout 按 bedrooms 分组计数，如 2 室几套、3 室几套
+
+example_questions:   # 以后做成 few-shot 示例和测试集
+  - 一共管理多少套房产？
+  - 按房间出租的房产有多少套？
+  - 这个月的应收租金和实收租金分别是多少？
+  - 上个月哪些房产欠租？
+  - 哪些水费还没给租客开发票？
+  - 平均空置天数是多少？
+  - 还没完成的查房有多少次？
+
+few_shot:   # 问题 → 标准 SQL，照这个思路写
+  - q: 一共有多少个房间？
+    sql: SELECT sum(bedrooms) AS total_rooms FROM gold.dim_property_layout
+  - q: 两室和三室的房子各有多少套？
+    sql: SELECT bedrooms, count(*) AS properties FROM gold.dim_property_layout WHERE bedrooms IN (2, 3) GROUP BY bedrooms ORDER BY bedrooms

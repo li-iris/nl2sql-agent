@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+logs/
+*.log
+*.bak*
+eval_out_*.txt
+compare_detail.jsonl
+compare_log.txt
+.git

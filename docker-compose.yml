@@ -1,0 +1,10 @@
+services:
+  api:
+    build: .
+    ports: ["8000:8000"]
+    env_file: .env
+    environment:
+      PGHOST: host.docker.internal
+      PGUSER: nl2sql_ro
+      PGDATABASE: rental_dwh
+    volumes: ["./logs:/app/logs"]

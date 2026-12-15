@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "rental-nl2sql": {
+      "command": "/Users/iris_li/Desktop/nl2sql-agent/.venv/bin/python",
+      "args": ["/Users/iris_li/Desktop/nl2sql-agent/mcp_server.py"],
+      "env": { "PGDATABASE": "rental_dwh_sim", "PGUSER": "nl2sql_ro" }
+    }
+  }
+}

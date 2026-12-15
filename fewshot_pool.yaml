@@ -1,0 +1,54 @@
+# 动态 few-shot 示例池：问题 → 标准 SQL。和测试集的问题不重复（防止「漏题」），但覆盖同类写法。
+- q: 两室的房子有几套？
+  sql: SELECT count(*) AS properties FROM gold.dim_property_layout WHERE bedrooms = 2
+- q: 四室及以上的房子有多少套？
+  sql: SELECT count(*) AS properties FROM gold.dim_property_layout WHERE bedrooms >= 4
+- q: 2026年3月的实收租金是多少？
+  sql: SELECT round(sum(total_recorded_aud), 2) AS received FROM gold.rpt_rent_received_month WHERE month_start = DATE '2026-03-01'
+- q: 2025年11月实收比应收差了多少？
+  sql: SELECT round(sum(recorded_minus_expected_with_rules_aud), 2) AS diff FROM gold.rpt_rent_received_month WHERE month_start = DATE '2025-11-01'
+- q: 截至2026年6月，有哪些房子累计欠租？列出地址和累计差额
+  sql: |
+    WITH bal AS (
+      SELECT property_id, month_start,
+             sum(recorded_minus_expected_with_rules_aud) OVER (PARTITION BY property_id ORDER BY month_start) AS cum_diff
+      FROM gold.rpt_rent_received_month
+    )
+    SELECT p.master_address_raw, round(b.cum_diff, 2) AS cum_diff
+    FROM bal b JOIN gold.dim_property p USING (property_id)
+    WHERE b.month_start = DATE '2026-06-01' AND b.cum_diff < 0
+    ORDER BY b.cum_diff
+- q: 2026年5月有多少套房在出租？
+  sql: SELECT count(DISTINCT property_id) AS rented FROM gold.fact_rent_roll_month WHERE month_start = DATE '2026-05-01' AND days_with_tenancy > 0
+- q: 最近一次查房是哪天？
+  sql: SELECT max(notice_date) AS last_inspection FROM gold.fact_inspection_notice WHERE notice_type = 'routine'
+- q: 每种换租情况各有多少个案例？
+  sql: SELECT turnover_section, count(*) AS cases FROM gold.fact_turnover_case GROUP BY turnover_section ORDER BY cases DESC
+- q: 水费平均每笔多少钱？
+  sql: SELECT round(avg(amount), 2) AS avg_amount FROM gold.fact_water_bill
+- q: 逾期最久的5笔水费是哪些？显示地址和逾期天数
+  sql: |
+    SELECT p.master_address_raw, w.days_past_due
+    FROM gold.fact_water_bill w JOIN gold.dim_property p USING (property_id)
+    WHERE w.follow_up_status = 'payment_overdue'
+    ORDER BY w.days_past_due DESC NULLS LAST
+    LIMIT 5
+- q: 2026年每个季度做了多少次查房？
+  sql: |
+    SELECT date_trunc('quarter', notice_date)::date AS quarter_start, count(*) AS inspections
+    FROM gold.fact_inspection_notice
+    WHERE notice_type = 'routine' AND notice_date >= DATE '2026-01-01' AND notice_date < DATE '2027-01-01'
+    GROUP BY 1 ORDER BY 1
+- q: 哪些房子空置超过60天？列出地址和空置天数
+  sql: |
+    SELECT p.master_address_raw, t.vacancy_days
+    FROM gold.fact_turnover_case t JOIN gold.dim_property p USING (property_id)
+    WHERE t.vacancy_days > 60
+    ORDER BY t.vacancy_days DESC
+- q: 还没找到下一个租客的换租案例有几个？
+  sql: SELECT count(*) AS cases FROM gold.fact_turnover_case WHERE NOT has_next_tenant
+- q: 最新月份整租房平均每套应收多少？
+  sql: |
+    SELECT round(avg(expected_rent_with_rules_aud), 2) AS avg_expected
+    FROM gold.rpt_rent_received_month
+    WHERE month_start = (SELECT max(month_start) FROM gold.rpt_rent_received_month) AND rent_basis = 'unit_rent'

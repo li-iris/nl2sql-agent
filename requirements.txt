@@ -1,0 +1,11 @@
+openai
+python-dotenv
+pyyaml
+psycopg[binary]
+langgraph
+fastapi
+uvicorn[standard]
+mcp<2
+mcp<2
+streamlit
+pandas
