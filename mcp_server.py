@@ -1,7 +1,7 @@
 """第 12 站：把问数 Agent 包装成 MCP 工具，Claude Desktop 等任何 MCP 客户端都能直接调用。
 两个工具：
   describe_data     告诉客户端有哪些表、能问什么口径（只给结构，不给数据）
-  ask_rental_data   用中文问数，返回 SQL、列名、结果（最多 50 行）、尝试次数
+  ask_rental_data   用自然语言问数，返回 SQL、列名、结果（最多 50 行）、尝试次数
 安全设计（面试重点）：
   1. 结果会被发给客户端的大模型 → 地址、租客姓名等敏感列一律脱敏（privacy.py）
   2. 默认连模拟库 rental_dwh_sim + 只读账号；SQL 层面仍走 graph 里的安全检查、只读事务、超时
@@ -28,7 +28,7 @@ def describe_data() -> dict:
 
 @mcp.tool()
 def ask_rental_data(question: str, thread_id: str = "mcp") -> dict:
-    """用中文问租房公司的经营数据，例如「这个月有多少套房在出租？」「截至2025年12月有几套房累计欠租？」。
+    """用自然语言问租房公司的经营数据，例如「这个月有多少套房在出租？」「截至2025年12月有几套房累计欠租？」。
     同一个 thread_id 支持追问（如「那上个月呢？」）。返回生成的 SQL 和查询结果；地址、姓名已脱敏。"""
     r = graph.ask(question, thread_id)
     rows, masked = mask(r["cols"], r["rows"][:50])
