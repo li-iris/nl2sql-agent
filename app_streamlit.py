@@ -32,7 +32,7 @@ for item in st.session_state.log:
             st.warning("改了 2 次仍然失败，没有给出结果（不会硬编一个数字）。")
         st.caption(f"{item['seconds']}s · {item['tokens']} tokens · 尝试 {len(item['tries'])} 次")
 
-q = st.chat_input("用中文问数据，比如：这个月有多少套房在出租？")
+q = st.chat_input("用自然语言问数据，比如：这个月有多少套房在出租？")
 if q:
     with st.spinner("生成 SQL 中…"):
         r = graph.ask(q, st.session_state.tid)
